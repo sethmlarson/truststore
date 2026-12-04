@@ -1,6 +1,7 @@
 import datetime
 import socket
 import ssl
+import sys
 
 import pytest
 import urllib3
@@ -92,3 +93,79 @@ def test_verify_mode_cert_none(trustme_ca, httpserver, httpserver_ssl_context):
     assert response.status == 200
     assert response.data == b"ok"
     assert len(w) == 1
+
+
+# ---------------------------------------------------------------------------
+# Regression test for https://github.com/sethmlarson/truststore/issues/214
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    sys.implementation.name != "cpython",
+    reason="_ssl C-extension fix is CPython-only",
+)
+def test_verify_mode_no_recursion_when_ssl_prepatched():
+    """
+    _set_ssl_context_verify_mode must not raise RecursionError when
+    ssl.SSLContext has been pre-patched before truststore injects.
+
+    The most common real-world trigger is pip's vendored truststore
+    (pip._vendor.truststore) being active in the same process — which
+    happens on every pip import, requiring no third-party monkey-patching.
+
+    Regression for: https://github.com/sethmlarson/truststore/issues/214
+    Related: #222, #165, #143, #121
+    """
+    # Simulate a "pre-patcher" by injecting truststore a second time.
+    # After the first inject_into_ssl(), ssl.SSLContext is already the
+    # truststore subclass; injecting again stacks another layer, which is
+    # exactly the state pip's vendored truststore creates.
+    truststore.inject_into_ssl()
+    truststore.inject_into_ssl()
+
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        assert ctx.check_hostname is True
+        assert ctx.verify_mode == ssl.CERT_REQUIRED
+
+        # This must not raise RecursionError
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        assert ctx.verify_mode == ssl.CERT_NONE
+
+        # Restore and confirm round-trip
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.check_hostname = True
+        assert ctx.verify_mode == ssl.CERT_REQUIRED
+        assert ctx.check_hostname is True
+    finally:
+        truststore.extract_from_ssl()
+        truststore.extract_from_ssl()
+
+
+@pytest.mark.skipif(
+    sys.implementation.name != "cpython",
+    reason="_ssl C-extension fix is CPython-only",
+)
+@pytest.mark.skipif(
+    not hasattr(sys.modules.get("pip", None), "_vendor"),
+    reason="pip not imported or vendored truststore not present",
+)
+def test_verify_mode_no_recursion_with_pip_vendor_truststore():
+    """
+    Verify the fix works specifically when pip's vendored truststore
+    has already patched ssl.SSLContext before the standalone package injects.
+    """
+    import pip._vendor.truststore as _pip_truststore
+
+    _pip_truststore.inject_into_ssl()
+    truststore.inject_into_ssl()
+
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE  # must not RecursionError
+        assert ctx.verify_mode == ssl.CERT_NONE
+    finally:
+        truststore.extract_from_ssl()
+        _pip_truststore.extract_from_ssl()
