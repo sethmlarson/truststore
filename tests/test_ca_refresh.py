@@ -9,6 +9,7 @@ import trustme
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from OpenSSL.crypto import X509
 
 import truststore
 import truststore._openssl as openssl_backend
@@ -36,14 +37,17 @@ def _handshake(ctx: truststore.SSLContext, cert: trustme.LeafCert) -> None:
     transfers = ((client_out, server_in), (server_out, client_in))
     completed = [False, False]
 
-    for _ in range(20):
+    while True:
+        progress = False
         # Advance each side until it needs records from its peer.
         for index, connection in enumerate(connections):
             if completed[index]:
                 continue
+
             try:
                 connection.do_handshake()
                 completed[index] = True
+                progress = True
             except ssl.SSLWantReadError:
                 pass
 
@@ -51,10 +55,12 @@ def _handshake(ctx: truststore.SSLContext, cert: trustme.LeafCert) -> None:
         for outgoing, incoming in transfers:
             if data := outgoing.read():
                 incoming.write(data)
+                progress = True
 
         if all(completed):
             return
-    raise RuntimeError("TLS handshake did not finish")
+        if not progress:
+            raise RuntimeError("TLS handshake made no progress")
 
 
 def _make_crl(
@@ -115,7 +121,11 @@ def test_reused_context_loads_replaced_default_bundle(
     second_ca = trustme.CA()
     first_pem = first_ca.cert_pem.bytes()
     second_pem = second_ca.cert_pem.bytes()
-    assert len(first_pem) == len(second_pem)
+
+    # The two signatures can produce PEM encodings of different lengths.
+    size = max(len(first_pem), len(second_pem))
+    first_pem = first_pem.ljust(size, b"\n")
+    second_pem = second_pem.ljust(size, b"\n")
 
     bundle = _default_bundle(monkeypatch, tmp_path, first_pem)
     ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -133,7 +143,8 @@ def test_reused_context_loads_replaced_default_bundle(
         after.st_size,
         after.st_mtime_ns,
     )
-    assert before.st_ctime_ns != after.st_ctime_ns
+    if before.st_ctime_ns == after.st_ctime_ns:
+        pytest.skip("The filesystem did not record a distinct change time")
 
     _handshake(ctx, second_ca.issue_cert("localhost"))
 
@@ -165,155 +176,105 @@ def test_reused_context_loads_changed_default_crl(
         _handshake(ctx, server_cert)
 
 
-class _RecordingContext:
-    """Record the CA loading operations used by the backend."""
+def _hashed_directory(directory: Path, ca: trustme.CA) -> str:
+    directory.mkdir()
+    pem = ca.cert_pem.bytes()
+    certificate = X509.from_cryptography(x509.load_pem_x509_certificate(pem))
+    (directory / f"{certificate.subject_name_hash():08x}.0").write_bytes(pem)
+    return str(directory)
 
-    def __init__(self, *, failures_remaining: int = 0) -> None:
-        self.default_path_loads = 0
-        self.file_loads: list[str] = []
-        self.failures_remaining = failures_remaining
+
+@pytest.mark.parametrize("multiple", [False, True])
+def test_changed_directory_on_reused_context(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, multiple: bool
+) -> None:
+    _default_bundle(monkeypatch, tmp_path, trustme.CA().cert_pem.bytes())
+    first, second = trustme.CA(), trustme.CA()
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    prefix = [str(tmp_path / "missing")] if multiple else []
+
+    for name, ca in (("first", first), ("second", second)):
+        directory = _hashed_directory(tmp_path / name, ca)
+        monkeypatch.setenv("SSL_CERT_DIR", os.pathsep.join([*prefix, directory]))
+
+        _handshake(ctx, ca.issue_cert("localhost"))
+
+
+@pytest.mark.parametrize("contents", [b"", b"invalid\n"])
+def test_changed_default_file_keeps_usable_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, contents: bytes
+) -> None:
+    ca = trustme.CA()
+    bundle = _default_bundle(monkeypatch, tmp_path, ca.cert_pem.bytes())
+    other = trustme.CA()
+    monkeypatch.setenv("SSL_CERT_DIR", _hashed_directory(tmp_path / "certs", other))
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    _handshake(ctx, ca.issue_cert("localhost"))
+
+    bundle.write_bytes(contents)
+    _handshake(ctx, other.issue_cert("localhost"))
+
+
+class _CountingContext(ssl.SSLContext):
+    registrations = 0
 
     def set_default_verify_paths(self) -> None:
-        self.default_path_loads += 1
-        if self.failures_remaining:
-            self.failures_remaining -= 1
-            raise ssl.SSLError("load failed")
-
-    def load_verify_locations(
-        self,
-        *,
-        cafile: str | None = None,
-        cadata: str | None = None,
-    ) -> None:
-        if cafile is not None:
-            self.file_loads.append(cafile)
+        super().set_default_verify_paths()
+        self.registrations += 1
 
 
-def _default_source(
-    *,
-    path: str = "/tmp/roots.pem",
-    capath: str | None = "/tmp/certs",
-    changed_ns: int = 5,
-) -> openssl_backend._CASourceState:
-    """Return a default-source state for mechanism tests."""
+def test_changed_file_does_not_reregister_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    bundle = _default_bundle(monkeypatch, tmp_path, trustme.CA().cert_pem.bytes())
+    ctx = _CountingContext(ssl.PROTOCOL_TLS_CLIENT)
 
-    cafile = openssl_backend._FileIdentity(
-        path=path,
-        device=1,
-        inode=2,
-        size=3,
-        modified_ns=4,
-        changed_ns=changed_ns,
-    )
-    return openssl_backend._CASourceState(
-        cafile=cafile,
-        capath=capath,
-        fallback_files=(),
-    )
+    # Neither reuse nor a file-only change should register the directory again.
+    for _ in range(2):
+        with openssl_backend._configure_context(ctx):
+            pass
 
-
-def _configure_twice(ctx: _RecordingContext) -> None:
-    """Run two automatic CA setup attempts on one context."""
-
-    with openssl_backend._configure_context(ctx):
-        pass
+    other = trustme.CA()
+    other.cert_pem.write_to_path(bundle)
     with openssl_backend._configure_context(ctx):
         pass
 
-
-def test_changed_default_file_does_not_reregister_default_path(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    path = "/tmp/roots.pem"
-    sources = iter(
-        (_default_source(path=path), _default_source(path=path, changed_ns=6))
-    )
-    monkeypatch.setattr(openssl_backend, "_discover_ca_source", lambda: next(sources))
-    ctx = _RecordingContext()
-
-    _configure_twice(ctx)
-
-    assert ctx.default_path_loads == 1
-    assert ctx.file_loads == [path]
+    assert ctx.registrations == 1
+    assert len(ctx.get_ca_certs()) == 2
 
 
-def test_changed_default_directory_is_registered(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    sources = iter(
-        (
-            _default_source(capath="/tmp/first-certs"),
-            _default_source(capath="/tmp/second-certs"),
-        )
-    )
-    monkeypatch.setattr(openssl_backend, "_discover_ca_source", lambda: next(sources))
-    ctx = _RecordingContext()
+def test_failed_alternate_can_be_retried(tmp_path: Path) -> None:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    bundle = tmp_path / "bundle.pem"
+    openssl_backend._load_alternates(ctx, [str(bundle)])
+    assert not ctx.get_ca_certs()
 
-    _configure_twice(ctx)
+    bundle.write_bytes(b"invalid\n")
 
-    assert ctx.default_path_loads == 2
-    assert ctx.file_loads == []
+    # A failed load must never mark the same file as already loaded.
+    for _ in range(2):
+        with pytest.raises(ssl.SSLError):
+            openssl_backend._load_alternates(ctx, [str(bundle)])
 
+    trustme.CA().cert_pem.write_to_path(bundle)
+    openssl_backend._load_alternates(ctx, [str(bundle)])
 
-def test_source_appearing_after_first_wrap_is_loaded(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source = _default_source(capath=None)
-    sources = iter((None, source))
-    monkeypatch.setattr(openssl_backend, "_discover_ca_source", lambda: next(sources))
-    ctx = _RecordingContext()
-
-    _configure_twice(ctx)
-
-    assert ctx.default_path_loads == 1
+    assert len(ctx.get_ca_certs()) == 1
 
 
-def test_empty_fallback_directory_does_not_hide_later_file(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    directory = tmp_path / "certs"
+def test_fallback_stops_at_first_usable_source(tmp_path: Path) -> None:
+    directory = tmp_path / "empty"
     directory.mkdir()
+    (directory / "12345678.0").write_bytes(b"\xff")
+    bundle = tmp_path / "roots.pem"
+    trustme.CA().cert_pem.write_to_path(bundle)
+    later = tmp_path / "later"
+    later.mkdir(mode=0)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 
-    # The first candidate looks valid by name but contains no readable PEM.
-    directory_file = directory / "12345678.0"
-    directory_file.write_bytes(b"\xff")
-    fallback_file = tmp_path / "roots.pem"
-    fallback_file.write_text("fallback")
+    try:
+        openssl_backend._load_alternates(ctx, [str(directory), str(bundle), str(later)])
+    finally:
+        later.chmod(0o700)
 
-    monkeypatch.setattr(
-        openssl_backend,
-        "_CA_FILE_CANDIDATES",
-        [str(directory), str(fallback_file)],
-    )
-
-    directory_identity = openssl_backend._file_identity(str(directory_file))
-    fallback_identity = openssl_backend._file_identity(str(fallback_file))
-    assert directory_identity is not None
-    assert fallback_identity is not None
-
-    source = openssl_backend._CASourceState(
-        cafile=None,
-        capath=None,
-        fallback_files=(directory_identity, fallback_identity),
-    )
-    ctx = _RecordingContext()
-
-    assert openssl_backend._load_ca_source(ctx, source)
-    assert ctx.file_loads == [str(fallback_file)]
-
-
-def test_failed_load_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
-    source = _default_source(capath=None)
-    monkeypatch.setattr(openssl_backend, "_discover_ca_source", lambda: source)
-    ctx = _RecordingContext(failures_remaining=1)
-
-    with (
-        pytest.raises(ssl.SSLError, match="load failed"),
-        openssl_backend._configure_context(ctx),
-    ):
-        pass
-    with openssl_backend._configure_context(ctx):
-        pass
-
-    assert ctx.default_path_loads == 2
+    assert len(ctx.get_ca_certs()) == 1
