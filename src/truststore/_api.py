@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import _ssl
+import contextlib
 import os
 import platform
 import socket
@@ -127,60 +128,34 @@ class SSLContext(_truststore_SSLContext_super_class):  # type: ignore[misc]
                         raise
                 return ret
 
-            def _stdlib_connect(
-                self, address: _SocketAddress, *, connect_ex: bool
-            ) -> int | None:
-                """Call the selected stdlib connection method."""
-                if connect_ex:
-                    return super().connect_ex(address)
-                super().connect(address)
-                return None
+            if _verify_after_handshake:
 
-            @typing.overload
-            def _connect_with_system_verifier(
-                self,
-                address: _SocketAddress,
-                *,
-                connect_ex: typing.Literal[False],
-            ) -> None: ...
+                @contextlib.contextmanager
+                def _defer_handshake(self) -> typing.Iterator[bool]:
+                    # A socket wrapped before connect creates its native SSL
+                    # object during connect. Restore the context before TLS.
+                    requested = self.do_handshake_on_connect
+                    self.do_handshake_on_connect = False
+                    try:
+                        with ctx_lock, _configure_context(self.context):
+                            yield requested
+                    finally:
+                        self.do_handshake_on_connect = requested
 
-            @typing.overload
-            def _connect_with_system_verifier(
-                self,
-                address: _SocketAddress,
-                *,
-                connect_ex: typing.Literal[True],
-            ) -> int: ...
+                def connect(self, addr: _SocketAddress) -> None:
+                    with self._defer_handshake() as requested:
+                        super().connect(addr)
 
-            def _connect_with_system_verifier(
-                self, address: _SocketAddress, *, connect_ex: bool
-            ) -> int | None:
-                if not _verify_after_handshake:
-                    return self._stdlib_connect(address, connect_ex=connect_ex)
+                    if requested:
+                        self.do_handshake()
 
-                do_handshake_on_connect = self.do_handshake_on_connect
-                self.do_handshake_on_connect = False
+                def connect_ex(self, addr: _SocketAddress) -> int:
+                    with self._defer_handshake() as requested:
+                        result = super().connect_ex(addr)
 
-                # CPython creates the native SSL object during connect() for an
-                # unconnected socket. It must inherit truststore's temporary state.
-                try:
-                    with ctx_lock, _configure_context(self.context):
-                        result = self._stdlib_connect(address, connect_ex=connect_ex)
-                finally:
-                    self.do_handshake_on_connect = do_handshake_on_connect
-
-                # Run the requested handshake after the public context state is
-                # restored, so truststore performs the peer verification.
-                if do_handshake_on_connect and (result is None or result == 0):
-                    self.do_handshake()
-
-                return result
-
-            def connect(self, address: _SocketAddress) -> None:
-                self._connect_with_system_verifier(address, connect_ex=False)
-
-            def connect_ex(self, address: _SocketAddress) -> int:
-                return self._connect_with_system_verifier(address, connect_ex=True)
+                    if requested and result == 0:
+                        self.do_handshake()
+                    return result
 
         self._ctx.sslsocket_class = TruststoreSSLSocket
         self._ctx.sslobject_class = TruststoreSSLObject
