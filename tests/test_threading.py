@@ -160,6 +160,8 @@ def handshake_wrap_then_connect(
         else:
             tls.connect(address)
 
+        assert tls.version() is not None
+
 
 def handshake_bio(ctx: ssl.SSLContext, server: Server) -> None:
     incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
@@ -199,6 +201,19 @@ post_handshake_verification_only = pytest.mark.skipif(
     sys.platform not in ("darwin", "win32"),
     reason="requires post-handshake peer verification",
 )
+
+
+@pytest.mark.parametrize("connect_ex", [False, True], ids=["connect", "connect_ex"])
+@pytest.mark.asyncio
+async def test_unconnected_socket_trusts_system_ca(
+    server: Server, *, connect_ex: bool
+) -> None:
+    # The server's CA is installed in the system store only.
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+    await asyncio.to_thread(
+        handshake_wrap_then_connect, ctx, server, connect_ex=connect_ex
+    )
 
 
 @post_handshake_verification_only
