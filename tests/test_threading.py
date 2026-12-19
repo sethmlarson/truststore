@@ -240,6 +240,31 @@ async def test_unconnected_socket_uses_system_verifier(
 
 @post_handshake_verification_only
 @pytest.mark.asyncio
+async def test_deferred_socket_verifies_without_the_context_lock(
+    invalid_server: Server,
+) -> None:
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    address = invalid_server.host, invalid_server.port
+
+    with (
+        await asyncio.to_thread(
+            socket.create_connection, address, NETWORK_TIMEOUT
+        ) as raw,
+        ctx.wrap_socket(
+            raw, server_hostname=invalid_server.host, do_handshake_on_connect=False
+        ) as tls,
+    ):
+        # The worker must finish verification while this thread owns the lock.
+        with ctx._ctx_lock, pytest.raises(ssl.SSLCertVerificationError):
+            await asyncio.wait_for(
+                asyncio.to_thread(tls.do_handshake), timeout=NETWORK_TIMEOUT
+            )
+
+        assert tls.fileno() == -1
+
+
+@post_handshake_verification_only
+@pytest.mark.asyncio
 async def test_peer_verification_does_not_need_the_context_lock(
     invalid_server: Server,
 ) -> None:
