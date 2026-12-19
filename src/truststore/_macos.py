@@ -3,7 +3,6 @@ import ctypes
 import platform
 import ssl
 import typing
-from collections.abc import Sequence
 from ctypes import (
     CDLL,
     POINTER,
@@ -337,7 +336,7 @@ def _cf_string_ref_to_str(cf_string_ref: CFStringRef) -> str | None:  # type: ig
 
 
 def _der_certs_to_cf_cert_array(
-    certs: Sequence[bytes],
+    certs: list[bytes],
 ) -> CFMutableArrayRef:  # type: ignore[valid-type]
     """Builds a CFArray of SecCertificateRefs from a list of DER-encoded certificates.
     Responsibility of the caller to call CoreFoundation.CFRelease on the CFArray.

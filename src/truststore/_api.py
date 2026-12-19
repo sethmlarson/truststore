@@ -45,10 +45,8 @@ _StrOrBytesPath: typing.TypeAlias = str | bytes | os.PathLike[str] | os.PathLike
 _PasswordType: typing.TypeAlias = str | bytes | typing.Callable[[], str | bytes]
 
 
-def _handshake_if_connected(
-    ssl_sock: ssl.SSLSocket, *, do_handshake_on_connect: bool
-) -> None:
-    """Run the requested handshake when wrap_socket() received a connected socket."""
+def _handshake_if_connected(ssl_sock: ssl.SSLSocket) -> None:
+    """Leave an unconnected socket's requested handshake for connect()."""
     try:
         ssl_sock.getpeername()
     except OSError as error:
@@ -57,16 +55,14 @@ def _handshake_if_connected(
         ssl_sock.close()
         raise
 
-    if not do_handshake_on_connect:
-        return
-    if ssl_sock.gettimeout() == 0.0:
-        ssl_sock.close()
-        raise ValueError(
-            "do_handshake_on_connect should not be specified for non-blocking sockets"
-        )
     try:
+        if ssl_sock.gettimeout() == 0.0:
+            raise ValueError(
+                "do_handshake_on_connect should not be specified for non-blocking sockets"
+            )
+
         ssl_sock.do_handshake()
-    except Exception:
+    except BaseException:
         ssl_sock.close()
         raise
 
@@ -112,18 +108,12 @@ def extract_from_ssl() -> None:
         pass
 
 
-class _VerificationStateCarrier(typing.Protocol):
-    _truststore_verification_state: PeerVerificationState | None
-
-
-def _stored_verification_state(
-    wrapped: _VerificationStateCarrier,
-) -> PeerVerificationState:
-    """Return the verification policy captured while wrapping the object."""
-    verification_state = wrapped._truststore_verification_state
-    if verification_state is None:
+def _verification_state(state: PeerVerificationState | None) -> PeerVerificationState:
+    """Require the policy captured before temporary context changes."""
+    if state is None:
         raise RuntimeError("Missing peer verification state")
-    return verification_state
+
+    return state
 
 
 class SSLContext(_truststore_SSLContext_super_class):  # type: ignore[misc]
@@ -150,7 +140,9 @@ class SSLContext(_truststore_SSLContext_super_class):  # type: ignore[misc]
             def do_handshake(self) -> None:
                 """Run the TLS handshake, then verify its peer certificate."""
                 if _verify_after_handshake:
-                    verification_state = _stored_verification_state(self)
+                    verification_state = _verification_state(
+                        self._truststore_verification_state
+                    )
                     super().do_handshake()
                     _verify_peercerts(
                         self,
@@ -160,12 +152,11 @@ class SSLContext(_truststore_SSLContext_super_class):  # type: ignore[misc]
                     return
 
                 with ctx_lock:
-                    verification_state = PeerVerificationState(self.context)
                     super().do_handshake()
                     _verify_peercerts(
                         self,
                         server_hostname=self.server_hostname,
-                        verification_state=verification_state,
+                        verification_state=PeerVerificationState(self.context),
                     )
 
         class TruststoreSSLSocket(ssl.SSLSocket):
@@ -177,15 +168,16 @@ class SSLContext(_truststore_SSLContext_super_class):  # type: ignore[misc]
             def do_handshake(self, block: bool = False) -> None:
                 """Run the TLS handshake, then verify its peer certificate."""
                 if _verify_after_handshake:
-                    verification_state = _stored_verification_state(self)
+                    verification_state = _verification_state(
+                        self._truststore_verification_state
+                    )
                     super().do_handshake(block)
                     self._verify_peer(verification_state)
                     return
 
                 with ctx_lock:
-                    verification_state = PeerVerificationState(self.context)
                     super().do_handshake(block)
-                    self._verify_peer(verification_state)
+                    self._verify_peer(PeerVerificationState(self.context))
 
             def _verify_peer(self, verification_state: PeerVerificationState) -> None:
                 """Verify the peer and close the socket on failure."""
@@ -231,41 +223,6 @@ class SSLContext(_truststore_SSLContext_super_class):  # type: ignore[misc]
         self._ctx.sslsocket_class = TruststoreSSLSocket
         self._ctx.sslobject_class = TruststoreSSLObject
 
-    def _wrap_socket_for_post_handshake_verification(
-        self,
-        sock: socket.socket,
-        *,
-        server_side: bool,
-        do_handshake_on_connect: bool,
-        suppress_ragged_eofs: bool,
-        server_hostname: str | None,
-        session: ssl.SSLSession | None,
-    ) -> ssl.SSLSocket:
-        """Wrap a socket without holding the context lock during its handshake."""
-        with self._ctx_lock:
-            verification_state = PeerVerificationState(self._ctx)
-
-            # Create under temporary OpenSSL state; handshake after restoring it.
-            with _configure_context(self._ctx):
-                ssl_sock = self._ctx.wrap_socket(
-                    sock,
-                    server_side=server_side,
-                    server_hostname=server_hostname,
-                    do_handshake_on_connect=False,
-                    suppress_ragged_eofs=suppress_ragged_eofs,
-                    session=session,
-                )
-
-            # Preserve the public verification policy for the later handshake.
-            ssl_sock._truststore_verification_state = verification_state  # type: ignore[attr-defined]
-            ssl_sock.do_handshake_on_connect = do_handshake_on_connect  # type: ignore[attr-defined]
-
-        _handshake_if_connected(
-            ssl_sock, do_handshake_on_connect=do_handshake_on_connect
-        )
-
-        return ssl_sock
-
     def wrap_socket(
         self,
         sock: socket.socket,
@@ -278,30 +235,28 @@ class SSLContext(_truststore_SSLContext_super_class):  # type: ignore[misc]
         if self.check_hostname and not server_hostname:
             raise ValueError("check_hostname requires server_hostname")
 
-        if _verify_after_handshake:
-            return self._wrap_socket_for_post_handshake_verification(
-                sock,
-                server_side=server_side,
-                do_handshake_on_connect=do_handshake_on_connect,
-                suppress_ragged_eofs=suppress_ragged_eofs,
-                server_hostname=server_hostname,
-                session=session,
-            )
-
         with self._ctx_lock:
             verification_state = PeerVerificationState(self._ctx)
+
+            # Native verification must run after the shared context is restored.
             with _configure_context(self._ctx):
                 ssl_sock = self._ctx.wrap_socket(
                     sock,
                     server_side=server_side,
                     server_hostname=server_hostname,
-                    do_handshake_on_connect=do_handshake_on_connect,
+                    do_handshake_on_connect=(
+                        do_handshake_on_connect and not _verify_after_handshake
+                    ),
                     suppress_ragged_eofs=suppress_ragged_eofs,
                     session=session,
                 )
 
-            # Connected sockets verify now; deferred sockets verify on handshake.
-            if ssl_sock.version() is not None:
+            if _verify_after_handshake:
+                # The context creates our socket subclass. An unconnected socket
+                # also needs the original preference when it later connects.
+                ssl_sock._truststore_verification_state = verification_state  # type: ignore[attr-defined]
+                ssl_sock.do_handshake_on_connect = do_handshake_on_connect  # type: ignore[attr-defined]
+            elif ssl_sock.version() is not None:
                 try:
                     _verify_peercerts(
                         ssl_sock,
@@ -312,6 +267,8 @@ class SSLContext(_truststore_SSLContext_super_class):  # type: ignore[misc]
                     ssl_sock.close()
                     raise
 
+        if _verify_after_handshake and do_handshake_on_connect:
+            _handshake_if_connected(ssl_sock)
         return ssl_sock
 
     def wrap_bio(
@@ -326,7 +283,9 @@ class SSLContext(_truststore_SSLContext_super_class):  # type: ignore[misc]
             raise ValueError("check_hostname requires server_hostname")
 
         with self._ctx_lock:
-            verification_state = PeerVerificationState(self._ctx)
+            if _verify_after_handshake:
+                verification_state = PeerVerificationState(self._ctx)
+
             with _configure_context(self._ctx):
                 ssl_obj = self._ctx.wrap_bio(
                     incoming,
@@ -335,8 +294,9 @@ class SSLContext(_truststore_SSLContext_super_class):  # type: ignore[misc]
                     server_side=server_side,
                     session=session,
                 )
-            # MemoryBIO defers its handshake, so retain the captured policy.
-            ssl_obj._truststore_verification_state = verification_state  # type: ignore[attr-defined]
+
+            if _verify_after_handshake:
+                ssl_obj._truststore_verification_state = verification_state  # type: ignore[attr-defined]
         return ssl_obj
 
     def load_verify_locations(

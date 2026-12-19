@@ -19,6 +19,6 @@ class PeerVerificationState:
         self.verify_flags = context.verify_flags
         self.verify_mode = context.verify_mode
 
-    def custom_ca_certs(self) -> tuple[bytes, ...]:
+    def custom_ca_certs(self) -> list[bytes]:
         """Return CA certificates after OpenSSL has resolved lazy capath entries."""
-        return tuple(self.context.get_ca_certs(binary_form=True))
+        return self.context.get_ca_certs(binary_form=True)

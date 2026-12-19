@@ -1,7 +1,6 @@
 import contextlib  # noqa: I001
 import ssl
 import typing
-from collections.abc import Sequence
 from ctypes import WinDLL  # type: ignore[attr-defined]
 from ctypes import WinError  # type: ignore[attr-defined]
 from ctypes import (
@@ -506,7 +505,7 @@ def _get_and_verify_cert_chain(
 
 def _verify_using_custom_ca_certs(
     verification_state: PeerVerificationState,
-    custom_ca_certs: Sequence[bytes],
+    custom_ca_certs: list[bytes],
     hIntermediateCertStore: HCERTSTORE,
     pPeerCertContext: c_void_p,
     pChainPara: PCERT_CHAIN_PARA,  # type: ignore[valid-type]

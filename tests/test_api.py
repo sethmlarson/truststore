@@ -534,14 +534,23 @@ def test_wrap_socket_server_hostname_validation(
 
 
 def test_failed_eager_handshake_closes_wrapped_socket() -> None:
-    ssl_sock = mock.Mock()
-    ssl_sock.gettimeout.return_value = None
-    ssl_sock.do_handshake.side_effect = ssl.SSLError("handshake failed")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    raw, peer = socket.socketpair()
+    with (
+        raw,
+        peer,
+        ctx.wrap_socket(
+            raw, server_hostname="localhost", do_handshake_on_connect=False
+        ) as tls,
+    ):
+        # A plain HTTP response on the TLS port fails the handshake.
+        peer.sendall(b"HTTP/1.0 400 Bad Request\r\n\r\n")
+        tls.settimeout(NETWORK_TIMEOUT)
 
-    with pytest.raises(ssl.SSLError, match="handshake failed"):
-        _api._handshake_if_connected(ssl_sock, do_handshake_on_connect=True)
+        with pytest.raises(ssl.SSLError):
+            _api._handshake_if_connected(tls)
 
-    ssl_sock.close.assert_called_once_with()
+        assert tls.fileno() == -1
 
 
 @empty_server_hostname_kwargs

@@ -12,7 +12,7 @@ import warnings
 import pytest
 
 import truststore
-from tests.conftest import Server
+from tests.conftest import NETWORK_TIMEOUT, Server
 from truststore import _api
 
 # Make sure the httpserver doesn't hang
@@ -162,26 +162,26 @@ def handshake_wrap_then_connect(
 
 
 def handshake_bio(ctx: ssl.SSLContext, server: Server) -> None:
-    # wrap_bio() + do_handshake() driven over a plain socket
-    sock = socket.create_connection((server.host, server.port))
-    try:
-        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
-        obj = ctx.wrap_bio(incoming, outgoing, server_hostname=server.host)
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    obj = ctx.wrap_bio(incoming, outgoing, server_hostname=server.host)
+    _finish_handshake(obj, incoming, outgoing, server)
+
+
+def _finish_handshake(
+    obj: ssl.SSLObject, incoming: ssl.MemoryBIO, outgoing: ssl.MemoryBIO, server: Server
+) -> None:
+    with socket.create_connection((server.host, server.port)) as sock:
         while True:
             try:
                 obj.do_handshake()
                 return
             except ssl.SSLWantReadError:
-                pending = outgoing.read()
-                if pending:
+                if pending := outgoing.read():
                     sock.sendall(pending)
-                chunk = sock.recv(65536)
-                if chunk:
+                if chunk := sock.recv(65536):
                     incoming.write(chunk)
                 else:
                     incoming.write_eof()
-    finally:
-        sock.close()
 
 
 handshakes = pytest.mark.parametrize(
@@ -223,57 +223,24 @@ async def test_unconnected_socket_uses_system_verifier(
     assert ctx.check_hostname is True
 
 
-@pytest.fixture
-def concurrent_rejecting_verifier(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make two verifier calls overlap, then reject both certificates."""
-    verification_started = threading.Barrier(2)
-
-    def reject_certificate(
-        _verification_state: object,
-        _cert_chain: list[bytes],
-        server_hostname: str | None = None,
-    ) -> None:
-        # Both calls must enter the verifier before either can finish.
-        verification_started.wait(timeout=socket.getdefaulttimeout())
-        raise ssl.SSLCertVerificationError("expected rejection")
-
-    monkeypatch.setattr(_api, "_verify_peercerts_impl", reject_certificate)
-
-
-def capture_bio_handshake_error(
-    context: ssl.SSLContext, server: Server
-) -> BaseException:
-    """Capture the exception raised by one BIO handshake."""
-    try:
-        handshake_bio(context, server)
-    except BaseException as error:  # noqa: BLE001
-        return error
-    return AssertionError("Handshake did not raise an error")
-
-
-def run_two_bio_handshakes(
-    context: ssl.SSLContext, server: Server
-) -> list[BaseException]:
-    """Run two BIO handshakes against one shared context."""
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [
-            pool.submit(capture_bio_handshake_error, context, server) for _ in range(2)
-        ]
-        return [future.result() for future in futures]
-
-
 @post_handshake_verification_only
-@pytest.mark.usefixtures("concurrent_rejecting_verifier")
 @pytest.mark.asyncio
-async def test_post_handshake_peer_verification_runs_concurrently(
+async def test_peer_verification_does_not_need_the_context_lock(
     invalid_server: Server,
 ) -> None:
-    context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    outcomes = await asyncio.to_thread(run_two_bio_handshakes, context, invalid_server)
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    obj = ctx.wrap_bio(incoming, outgoing, server_hostname=invalid_server.host)
 
-    assert all(isinstance(error, ssl.SSLCertVerificationError) for error in outcomes), [
-        type(error).__name__ for error in outcomes
-    ]
+    # A different thread owns the context lock for the whole handshake.
+    # The native verifier still has to reject the untrusted issuer.
+    with ctx._ctx_lock, pytest.raises(ssl.SSLCertVerificationError):
+        await asyncio.wait_for(
+            asyncio.to_thread(
+                _finish_handshake, obj, incoming, outgoing, invalid_server
+            ),
+            timeout=NETWORK_TIMEOUT,
+        )
 
 
 @handshakes
