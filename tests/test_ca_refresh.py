@@ -8,7 +8,7 @@ import pytest
 import trustme
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from OpenSSL.crypto import X509
 
 import truststore
@@ -76,8 +76,7 @@ def _make_crl(
     now = dt.datetime.now(dt.timezone.utc)
     ca_certificate = x509.load_pem_x509_certificate(ca.cert_pem.bytes())
     ca_key = serialization.load_pem_private_key(ca.private_key_pem.bytes(), None)
-    if not isinstance(ca_key, ec.EllipticCurvePrivateKey):
-        raise TypeError("Expected trustme to generate an EC CA key")
+    assert isinstance(ca_key, (ec.EllipticCurvePrivateKey, rsa.RSAPrivateKey))
 
     builder = (
         x509.CertificateRevocationListBuilder()
@@ -217,10 +216,16 @@ def test_changed_default_file_keeps_usable_directory(
 
 class _CountingContext(ssl.SSLContext):
     registrations = 0
+    file_loads = 0
 
     def set_default_verify_paths(self) -> None:
         super().set_default_verify_paths()
         self.registrations += 1
+
+    def load_verify_locations(self, cafile=None, capath=None, cadata=None) -> None:
+        super().load_verify_locations(cafile, capath, cadata)
+        if cafile is not None:
+            self.file_loads += 1
 
 
 def test_changed_file_does_not_reregister_directory(
@@ -234,13 +239,40 @@ def test_changed_file_does_not_reregister_directory(
         with openssl_backend._configure_context(ctx):
             pass
 
+        assert ctx.registrations == 1
+        assert ctx.file_loads == 0
+        assert len(ctx.get_ca_certs()) == 1
+
     other = trustme.CA()
     other.cert_pem.write_to_path(bundle)
     with openssl_backend._configure_context(ctx):
         pass
 
     assert ctx.registrations == 1
+    assert ctx.file_loads == 1
     assert len(ctx.get_ca_certs()) == 2
+
+
+def test_retry_default_file_after_silent_load_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _default_bundle(monkeypatch, tmp_path, trustme.CA().cert_pem.bytes())
+    ctx = _CountingContext(ssl.PROTOCOL_TLS_CLIENT)
+    trustme.CA().configure_trust(ctx)
+    defaults = ssl.get_default_verify_paths()
+
+    # OpenSSL can report success even when the file disappears after discovery.
+    with monkeypatch.context() as patch:
+        patch.setenv("SSL_CERT_FILE", str(tmp_path / "missing"))
+        openssl_backend._load_defaults(ctx, defaults)
+
+    assert len(ctx.get_ca_certs()) == 1
+
+    with openssl_backend._configure_context(ctx):
+        pass
+
+    assert len(ctx.get_ca_certs()) == 2
+    assert ctx.registrations == 1
 
 
 def test_failed_alternate_can_be_retried(tmp_path: Path) -> None:

@@ -23,7 +23,7 @@ _CA_FILE_CANDIDATES = [
 ]
 
 _HASHED_CERT_FILENAME_RE = re.compile(r"^[0-9a-fA-F]{8}\.[0-9]$")
-_CONTEXT_STATE_ATTR = "_truststore_openssl_ca_state"
+_CONTEXT_CA_STATE_ATTR = "_truststore_openssl_ca_state"
 
 
 class _FileIdentity(typing.NamedTuple):
@@ -63,7 +63,7 @@ def _load_defaults(ctx: ssl.SSLContext, defaults: ssl.DefaultVerifyPaths) -> Non
         defaults.capath,
         os.environ.get(defaults.openssl_capath_env),
     )
-    previous = getattr(ctx, _CONTEXT_STATE_ATTR, None)
+    previous = getattr(ctx, _CONTEXT_CA_STATE_ATTR, None)
     if source == previous:
         return
 
@@ -73,25 +73,30 @@ def _load_defaults(ctx: ssl.SSLContext, defaults: ssl.DefaultVerifyPaths) -> Non
         and source.directory_override == previous.directory_override
         and source.cafile is not None
     ):
-        # Avoid duplicating lazy directory lookups when only the file changes.
+        # The directory is already registered. Keep it usable and retry the
+        # file on the next wrap if the replacement isn't ready yet.
         try:
             ctx.load_verify_locations(cafile=source.cafile.path)
         except OSError:
-            # An explicit file load is stricter than the runtime's defaults.
-            # Let the runtime decide whether another source is still usable.
-            ctx.set_default_verify_paths()
+            return
     else:
+        before = ctx.cert_store_stats()
         ctx.set_default_verify_paths()
 
-    setattr(ctx, _CONTEXT_STATE_ATTR, source)
+        # Default setup can silently skip a file. If nothing was added, confirm
+        # the file with an explicit load on the next wrap, even for duplicates.
+        if source.cafile is not None and ctx.cert_store_stats() == before:
+            source = source._replace(cafile=None)
+
+    setattr(ctx, _CONTEXT_CA_STATE_ATTR, source)
 
 
 def _load_alternates(ctx: ssl.SSLContext, candidates: typing.Iterable[str]) -> None:
     # Stop at the first usable source. Later candidates can be inaccessible.
-    previous = getattr(ctx, _CONTEXT_STATE_ATTR, None)
+    previous = getattr(ctx, _CONTEXT_CA_STATE_ATTR, None)
     for path in candidates:
         if os.path.isdir(path):
-            files = tuple(_directory_file_identities(path))
+            files = _directory_file_identities(path)
             if not files:
                 continue
             if files == previous:
@@ -102,7 +107,7 @@ def _load_alternates(ctx: ssl.SSLContext, candidates: typing.Iterable[str]) -> N
                 continue
 
             ctx.load_verify_locations(cadata=cadata)
-            setattr(ctx, _CONTEXT_STATE_ATTR, files)
+            setattr(ctx, _CONTEXT_CA_STATE_ATTR, files)
             return
 
         if os.path.isfile(path):
@@ -111,7 +116,7 @@ def _load_alternates(ctx: ssl.SSLContext, candidates: typing.Iterable[str]) -> N
                 return
 
             ctx.load_verify_locations(cafile=path)
-            setattr(ctx, _CONTEXT_STATE_ATTR, identity)
+            setattr(ctx, _CONTEXT_CA_STATE_ATTR, identity)
             return
 
 
@@ -135,8 +140,8 @@ def _file_identity(path: str | None) -> _FileIdentity | None:
     )
 
 
-def _directory_file_identities(path: str) -> list[_FileIdentity]:
-    """Return identities for hashed certificate files in one directory."""
+def _directory_file_identities(path: str) -> tuple[_FileIdentity, ...]:
+    """Return hashed certificate file identities in filename order."""
 
     files = []
     for name in sorted(os.listdir(path)):
@@ -146,7 +151,7 @@ def _directory_file_identities(path: str) -> list[_FileIdentity]:
         identity = _file_identity(os.path.join(path, name))
         if identity is not None:
             files.append(identity)
-    return files
+    return tuple(files)
 
 
 def load_cadir_to_cadata(cadir: str) -> str | None:
