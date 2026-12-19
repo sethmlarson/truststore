@@ -1,6 +1,9 @@
 import datetime
+import inspect
 import socket
 import ssl
+import sys
+from unittest import mock
 
 import pytest
 import urllib3
@@ -92,3 +95,106 @@ def test_verify_mode_cert_none(trustme_ca, httpserver, httpserver_ssl_context):
     assert response.status == 200
     assert response.data == b"ok"
     assert len(w) == 1
+
+
+def _handshake(ctx: ssl.SSLContext, httpserver) -> None:
+    with (
+        socket.create_connection(
+            (httpserver.host, httpserver.port), timeout=NETWORK_TIMEOUT
+        ) as sock,
+        ctx.wrap_socket(sock, server_hostname="localhost"),
+    ):
+        pass
+
+
+def test_set_ecdh_curve_is_applied(trustme_ca, httpserver, httpserver_ssl_context):
+    httpserver_ssl_context.set_ecdh_curve("prime256v1")
+
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    trustme_ca.configure_trust(ctx)
+    ctx.set_ecdh_curve("prime256v1")
+    _handshake(ctx, httpserver)
+
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    trustme_ca.configure_trust(ctx)
+    ctx.set_ecdh_curve("secp384r1")
+    with pytest.raises(ssl.SSLError):
+        _handshake(ctx, httpserver)
+
+
+requires_py315 = pytest.mark.skipif(
+    sys.version_info < (3, 15),
+    reason="SSLContext.set_groups() and friends were added in Python 3.15",
+)
+
+
+@requires_py315
+def test_set_groups_is_applied(trustme_ca, httpserver, httpserver_ssl_context):
+    httpserver_ssl_context.set_groups("X25519")
+
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    trustme_ca.configure_trust(ctx)
+    ctx.set_groups("X25519:secp384r1")
+    _handshake(ctx, httpserver)
+
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    trustme_ca.configure_trust(ctx)
+    ctx.set_groups("secp384r1")
+    with pytest.raises(ssl.SSLError):
+        _handshake(ctx, httpserver)
+
+
+@requires_py315
+def test_set_ciphersuites_is_applied(trustme_ca, httpserver, httpserver_ssl_context):
+    httpserver_ssl_context.set_ciphersuites("TLS_AES_256_GCM_SHA384")
+
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    trustme_ca.configure_trust(ctx)
+    ctx.set_ciphersuites("TLS_CHACHA20_POLY1305_SHA256")
+    with pytest.raises(ssl.SSLError):
+        _handshake(ctx, httpserver)
+
+
+@requires_py315
+def test_set_server_sigalgs_is_applied(trustme_ca, httpserver):
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    trustme_ca.configure_trust(ctx)
+    # trustme issues ECDSA certificates, which can't sign with Ed25519.
+    ctx.set_server_sigalgs("ed25519")
+    with pytest.raises(ssl.SSLError):
+        _handshake(ctx, httpserver)
+
+
+@requires_py315
+def test_set_client_sigalgs_and_get_groups_delegate():
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    with mock.patch.object(ctx._ctx, "set_client_sigalgs") as set_client_sigalgs:
+        ctx.set_client_sigalgs("ed25519")
+    set_client_sigalgs.assert_called_once_with("ed25519")
+
+    with mock.patch.object(ctx._ctx, "get_groups", return_value=["x25519"]) as get:
+        assert ctx.get_groups(include_aliases=True) == ["x25519"]
+    get.assert_called_once_with(include_aliases=True)
+
+
+# Server-side settings that truststore.SSLContext doesn't need to forward.
+_NOT_FORWARDED = {"load_dh_params", "set_servername_callback"}
+
+
+@pytest.mark.skipif(
+    sys.implementation.name != "cpython",
+    reason="Only CPython subclasses ssl.SSLContext, elsewhere a gap raises",
+)
+def test_public_sslcontext_methods_are_forwarded():
+    # On CPython a method inherited from ssl.SSLContext acts on the outer
+    # context, which truststore never uses for handshakes, so the setting
+    # would be lost without any error.
+    missing = {
+        name
+        for name in dir(ssl.SSLContext)
+        if not name.startswith("_")
+        and inspect.isroutine(inspect.getattr_static(ssl.SSLContext, name))
+        and name not in truststore.SSLContext.__dict__
+        and name not in _NOT_FORWARDED
+    }
+    assert missing == set()

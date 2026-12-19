@@ -215,6 +215,26 @@ class SSLContext(_truststore_SSLContext_super_class):  # type: ignore[misc]
     def get_ciphers(self) -> typing.Any:
         return self._ctx.get_ciphers()
 
+    def set_ecdh_curve(self, name: str, /) -> None:
+        return self._ctx.set_ecdh_curve(name)
+
+    if sys.version_info >= (3, 15):
+
+        def set_groups(self, grouplist: str, /) -> None:
+            return self._ctx.set_groups(grouplist)
+
+        def get_groups(self, *, include_aliases: bool = False) -> list[str]:
+            return self._ctx.get_groups(include_aliases=include_aliases)
+
+        def set_ciphersuites(self, ciphersuites: str, /) -> None:
+            return self._ctx.set_ciphersuites(ciphersuites)
+
+        def set_client_sigalgs(self, sigalgslist: str, /) -> None:
+            return self._ctx.set_client_sigalgs(sigalgslist)
+
+        def set_server_sigalgs(self, sigalgslist: str, /) -> None:
+            return self._ctx.set_server_sigalgs(sigalgslist)
+
     if sys.version_info >= (3, 13):
 
         def set_psk_client_callback(
