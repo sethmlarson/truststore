@@ -1,9 +1,12 @@
+import asyncio
 import datetime
 import socket
 import ssl
 
 import pytest
+import trustme
 import urllib3
+from pytest_httpserver import HTTPServer
 from urllib3.exceptions import InsecureRequestWarning, SSLError
 
 import truststore
@@ -52,6 +55,30 @@ def test_check_hostname_rejects_mismatch(trustme_ca, httpserver):
         pytest.raises(ssl.SSLCertVerificationError),
     ):
         ctx.wrap_socket(sock, server_hostname="wrong.example")
+
+
+@pytest.mark.asyncio
+async def test_asyncio_verifies_issuer_and_hostname(
+    trustme_ca: trustme.CA, httpserver: HTTPServer
+) -> None:
+    # asyncio uses wrap_bio(), where the handshake runs after wrapping.
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    address = httpserver.host, httpserver.port
+
+    with pytest.raises(ssl.SSLCertVerificationError):
+        await asyncio.open_connection(*address, ssl=ctx, server_hostname="localhost")
+
+    trustme_ca.configure_trust(ctx)
+    _, writer = await asyncio.open_connection(
+        *address, ssl=ctx, server_hostname="localhost"
+    )
+    writer.close()
+    await writer.wait_closed()
+
+    with pytest.raises(ssl.SSLCertVerificationError):
+        await asyncio.open_connection(
+            *address, ssl=ctx, server_hostname="wrong.example"
+        )
 
 
 def test_verify_mode_cert_none(trustme_ca, httpserver, httpserver_ssl_context):
