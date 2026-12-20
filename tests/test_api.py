@@ -21,6 +21,7 @@ import urllib3.exceptions
 import truststore
 from tests import SSLContextAdapter
 from tests.conftest import NETWORK_TIMEOUT, decorator_requires_internet
+from truststore import _api
 
 # Make sure the httpserver doesn't hang
 # if the client drops the connection due to a cert verification error
@@ -530,6 +531,26 @@ def test_wrap_socket_server_hostname_validation(
     with pytest.raises(ValueError) as e:
         ctx.wrap_socket(sock, **server_hostname_kwargs)
     assert str(e.value) == "check_hostname requires server_hostname"
+
+
+def test_failed_eager_handshake_closes_wrapped_socket() -> None:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    raw, peer = socket.socketpair()
+    with (
+        raw,
+        peer,
+        ctx.wrap_socket(
+            raw, server_hostname="localhost", do_handshake_on_connect=False
+        ) as tls,
+    ):
+        # A plain HTTP response on the TLS port fails the handshake.
+        peer.sendall(b"HTTP/1.0 400 Bad Request\r\n\r\n")
+        tls.settimeout(NETWORK_TIMEOUT)
+
+        with pytest.raises(ssl.SSLError):
+            _api._handshake_if_connected(tls)
+
+        assert tls.fileno() == -1
 
 
 @empty_server_hostname_kwargs

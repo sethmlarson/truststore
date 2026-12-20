@@ -13,7 +13,7 @@ import warnings
 import pytest
 
 import truststore
-from tests.conftest import Server
+from tests.conftest import NETWORK_TIMEOUT, Server
 from truststore import _api
 
 # Make sure the httpserver doesn't hang
@@ -165,26 +165,26 @@ def handshake_wrap_then_connect(
 
 
 def handshake_bio(ctx: ssl.SSLContext, server: Server) -> None:
-    # wrap_bio() + do_handshake() driven over a plain socket
-    sock = socket.create_connection((server.host, server.port))
-    try:
-        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
-        obj = ctx.wrap_bio(incoming, outgoing, server_hostname=server.host)
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    obj = ctx.wrap_bio(incoming, outgoing, server_hostname=server.host)
+    _finish_handshake(obj, incoming, outgoing, server)
+
+
+def _finish_handshake(
+    obj: ssl.SSLObject, incoming: ssl.MemoryBIO, outgoing: ssl.MemoryBIO, server: Server
+) -> None:
+    with socket.create_connection((server.host, server.port)) as sock:
         while True:
             try:
                 obj.do_handshake()
                 return
             except ssl.SSLWantReadError:
-                pending = outgoing.read()
-                if pending:
+                if pending := outgoing.read():
                     sock.sendall(pending)
-                chunk = sock.recv(65536)
-                if chunk:
+                if chunk := sock.recv(65536):
                     incoming.write(chunk)
                 else:
                     incoming.write_eof()
-    finally:
-        sock.close()
 
 
 handshakes = pytest.mark.parametrize(
@@ -237,6 +237,51 @@ async def test_unconnected_socket_uses_system_verifier(
     assert unconnected.value.verify_code == connected.value.verify_code
     assert ctx.verify_mode == ssl.CERT_REQUIRED
     assert ctx.check_hostname is True
+
+
+@post_handshake_verification_only
+@pytest.mark.asyncio
+async def test_deferred_socket_verifies_without_the_context_lock(
+    invalid_server: Server,
+) -> None:
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    address = invalid_server.host, invalid_server.port
+
+    with (
+        await asyncio.to_thread(
+            socket.create_connection, address, NETWORK_TIMEOUT
+        ) as raw,
+        ctx.wrap_socket(
+            raw, server_hostname=invalid_server.host, do_handshake_on_connect=False
+        ) as tls,
+    ):
+        # The worker must finish verification while this thread owns the lock.
+        with ctx._ctx_lock, pytest.raises(ssl.SSLCertVerificationError):
+            await asyncio.wait_for(
+                asyncio.to_thread(tls.do_handshake), timeout=NETWORK_TIMEOUT
+            )
+
+        assert tls.fileno() == -1
+
+
+@post_handshake_verification_only
+@pytest.mark.asyncio
+async def test_peer_verification_does_not_need_the_context_lock(
+    invalid_server: Server,
+) -> None:
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    obj = ctx.wrap_bio(incoming, outgoing, server_hostname=invalid_server.host)
+
+    # A different thread owns the context lock for the whole handshake.
+    # The native verifier still has to reject the untrusted issuer.
+    with ctx._ctx_lock, pytest.raises(ssl.SSLCertVerificationError):
+        await asyncio.wait_for(
+            asyncio.to_thread(
+                _finish_handshake, obj, incoming, outgoing, invalid_server
+            ),
+            timeout=NETWORK_TIMEOUT,
+        )
 
 
 @handshakes
