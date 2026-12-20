@@ -29,6 +29,7 @@ async def test_aiohttp_custom_ca(server: Server) -> None:
     async with ClientSession() as client:
         resp = await client.get(server.base_url, ssl=ctx)
         assert resp.status == 200
+        assert resp.headers["Connection"].lower() == "close"
 
 
 @pytest.mark.asyncio
