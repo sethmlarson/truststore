@@ -23,38 +23,135 @@ _CA_FILE_CANDIDATES = [
 ]
 
 _HASHED_CERT_FILENAME_RE = re.compile(r"^[0-9a-fA-F]{8}\.[0-9]$")
+_CONTEXT_CA_STATE_ATTR = "_truststore_openssl_ca_state"
+
+
+class _FileIdentity(typing.NamedTuple):
+    """Identify a file version without reading its contents."""
+
+    path: str
+    device: int
+    inode: int
+    size: int
+    modified_ns: int
+    changed_ns: int
+
+
+class _DefaultPaths(typing.NamedTuple):
+    cafile: _FileIdentity | None
+    capath: str | None
+    directory_override: str | None
 
 
 @contextlib.contextmanager
 def _configure_context(ctx: ssl.SSLContext) -> typing.Iterator[None]:
-    # First, check whether the default locations from OpenSSL
-    # seem like they will give us a usable set of CA certs.
-    # ssl.get_default_verify_paths already takes care of:
-    # - getting cafile from either the SSL_CERT_FILE env var
-    #   or the path configured when OpenSSL was compiled,
-    #   and verifying that that path exists
-    # - getting capath from either the SSL_CERT_DIR env var
-    #   or the path configured when OpenSSL was compiled,
-    #   and verifying that that path exists
-    # In addition we'll check whether capath appears to contain certs.
+    """Refresh the selected source under the context's existing lock."""
     defaults = ssl.get_default_verify_paths()
     if defaults.cafile or (defaults.capath and _capath_contains_certs(defaults.capath)):
-        ctx.set_default_verify_paths()
+        _load_defaults(ctx, defaults)
     else:
-        # cafile from OpenSSL doesn't exist and capath from OpenSSL doesn't
-        # contain certs. If the path is a directory, load the PEM files in
-        # that directory; if it's a single file, load it as a file.
-        for cafile_or_cadir in _CA_FILE_CANDIDATES:
-            if os.path.isdir(cafile_or_cadir):
-                cadata = load_cadir_to_cadata(cafile_or_cadir)
-                if cadata:
-                    ctx.load_verify_locations(cadata=cadata)
-                    break
-            elif os.path.isfile(cafile_or_cadir):
-                ctx.load_verify_locations(cafile=cafile_or_cadir)
-                break
+        _load_alternates(ctx, _CA_FILE_CANDIDATES)
 
     yield
+
+
+def _load_defaults(ctx: ssl.SSLContext, defaults: ssl.DefaultVerifyPaths) -> None:
+    # Python filters out directory lists like /one:/two. OpenSSL uses the
+    # full setting, even if both lists resolve to None in defaults.capath.
+    source = _DefaultPaths(
+        _file_identity(defaults.cafile),
+        defaults.capath,
+        os.environ.get(defaults.openssl_capath_env),
+    )
+    previous = getattr(ctx, _CONTEXT_CA_STATE_ATTR, None)
+    if source == previous:
+        return
+
+    if (
+        isinstance(previous, _DefaultPaths)
+        and source.capath == previous.capath
+        and source.directory_override == previous.directory_override
+        and source.cafile is not None
+    ):
+        # The directory is already registered. Keep it usable and retry the
+        # file on the next wrap if the replacement isn't ready yet.
+        try:
+            ctx.load_verify_locations(cafile=source.cafile.path)
+        except OSError:
+            return
+    else:
+        before = ctx.cert_store_stats()
+        ctx.set_default_verify_paths()
+
+        # Default setup can silently skip a file. If nothing was added, confirm
+        # the file with an explicit load on the next wrap, even for duplicates.
+        if source.cafile is not None and ctx.cert_store_stats() == before:
+            source = source._replace(cafile=None)
+
+    setattr(ctx, _CONTEXT_CA_STATE_ATTR, source)
+
+
+def _load_alternates(ctx: ssl.SSLContext, candidates: typing.Iterable[str]) -> None:
+    # Stop at the first usable source. Later candidates can be inaccessible.
+    previous = getattr(ctx, _CONTEXT_CA_STATE_ATTR, None)
+    for path in candidates:
+        if os.path.isdir(path):
+            files = _directory_file_identities(path)
+            if not files:
+                continue
+            if files == previous:
+                return
+
+            cadata = load_cadir_to_cadata(path)
+            if not cadata:
+                continue
+
+            ctx.load_verify_locations(cadata=cadata)
+            setattr(ctx, _CONTEXT_CA_STATE_ATTR, files)
+            return
+
+        if os.path.isfile(path):
+            identity = _file_identity(path)
+            if identity is not None and identity == previous:
+                return
+
+            ctx.load_verify_locations(cafile=path)
+            setattr(ctx, _CONTEXT_CA_STATE_ATTR, identity)
+            return
+
+
+def _file_identity(path: str | None) -> _FileIdentity | None:
+    """Return the file metadata that changes for ordinary content updates."""
+
+    if path is None:
+        return None
+
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return _FileIdentity(
+        path=path,
+        device=stat.st_dev,
+        inode=stat.st_ino,
+        size=stat.st_size,
+        modified_ns=stat.st_mtime_ns,
+        changed_ns=stat.st_ctime_ns,
+    )
+
+
+def _directory_file_identities(path: str) -> tuple[_FileIdentity, ...]:
+    """Return hashed certificate file identities in filename order."""
+
+    files = []
+    for name in sorted(os.listdir(path)):
+        if not _HASHED_CERT_FILENAME_RE.match(name):
+            continue
+
+        identity = _file_identity(os.path.join(path, name))
+        if identity is not None:
+            files.append(identity)
+    return tuple(files)
 
 
 def load_cadir_to_cadata(cadir: str) -> str | None:
