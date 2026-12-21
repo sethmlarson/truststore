@@ -47,7 +47,15 @@ class _DefaultPaths(typing.NamedTuple):
 def _configure_context(ctx: ssl.SSLContext) -> typing.Iterator[None]:
     """Refresh the selected source under the context's existing lock."""
     defaults = ssl.get_default_verify_paths()
-    if defaults.cafile or (defaults.capath and _capath_contains_certs(defaults.capath)):
+
+    # Python filters out missing paths and treats a directory list as one
+    # path. Let OpenSSL interpret either override, even an empty value.
+    if (
+        defaults.openssl_cafile_env in os.environ
+        or defaults.openssl_capath_env in os.environ
+        or defaults.cafile
+        or (defaults.capath and _capath_contains_certs(defaults.capath))
+    ):
         _load_defaults(ctx, defaults)
     else:
         _load_alternates(ctx, _CA_FILE_CANDIDATES)
