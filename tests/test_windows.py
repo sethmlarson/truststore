@@ -6,7 +6,7 @@ import pytest
 import trustme
 
 if sys.platform == "win32":
-    from ctypes import WINFUNCTYPE, c_void_p, cast, pointer, sizeof
+    from ctypes import WINFUNCTYPE, WinError, c_long, c_void_p, cast, pointer, sizeof
 
     from truststore import _windows as windows
 
@@ -52,6 +52,34 @@ def test_policy_error_buffer_size_counts_wide_characters(
         windows._verify_peercerts_impl(context, [certificate_der], "example.com")
 
     assert observed_size == (1024, 1024)
+
+
+def test_chain_build_failure_does_not_free_null_chain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # WinError() reports GetLastError() as a signed C long.
+    chain_error = c_long(0x80096005).value
+    freed_chain_contexts = []
+
+    def fail_get_certificate_chain(*args: object) -> None:
+        raise WinError(chain_error)
+
+    monkeypatch.setattr(windows, "CertGetCertificateChain", fail_get_certificate_chain)
+    monkeypatch.setattr(
+        windows, "CertFreeCertificateChain", freed_chain_contexts.append
+    )
+
+    certificate = trustme.CA().issue_cert("example.com")
+    certificate_der = ssl.PEM_cert_to_DER_cert(
+        certificate.cert_chain_pems[0].bytes().decode("ascii")
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+    with pytest.raises(OSError) as error:
+        windows._verify_peercerts_impl(context, [certificate_der], "example.com")
+
+    assert error.value.winerror == chain_error
+    assert freed_chain_contexts == []
 
 
 def test_policy_api_failure_raises_windows_error() -> None:
