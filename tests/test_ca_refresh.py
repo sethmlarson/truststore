@@ -275,10 +275,28 @@ def test_retry_default_file_after_silent_load_failure(
     assert ctx.registrations == 1
 
 
-def test_failed_alternate_can_be_retried(tmp_path: Path) -> None:
+def _default_paths(
+    monkeypatch: pytest.MonkeyPatch, cafile: str, capath: str
+) -> ssl.DefaultVerifyPaths:
+    """Let Python filter the paths, then treat them as compiled defaults."""
+    monkeypatch.setenv("SSL_CERT_FILE", cafile)
+    monkeypatch.setenv("SSL_CERT_DIR", capath)
+    paths = ssl.get_default_verify_paths()._replace(
+        openssl_cafile=cafile, openssl_capath=capath
+    )
+    monkeypatch.delenv("SSL_CERT_FILE")
+    monkeypatch.delenv("SSL_CERT_DIR")
+    return paths
+
+
+def test_failed_alternate_can_be_retried(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     bundle = tmp_path / "bundle.pem"
-    openssl_backend._load_alternates(ctx, [str(bundle)])
+    defaults = _default_paths(monkeypatch, str(tmp_path / "missing.pem"), "")
+
+    openssl_backend._load_alternates(ctx, defaults, [str(bundle)])
     assert not ctx.get_ca_certs()
 
     bundle.write_bytes(b"invalid\n")
@@ -286,10 +304,10 @@ def test_failed_alternate_can_be_retried(tmp_path: Path) -> None:
     # A failed load must never mark the same file as already loaded.
     for _ in range(2):
         with pytest.raises(ssl.SSLError):
-            openssl_backend._load_alternates(ctx, [str(bundle)])
+            openssl_backend._load_alternates(ctx, defaults, [str(bundle)])
 
     trustme.CA().cert_pem.write_to_path(bundle)
-    openssl_backend._load_alternates(ctx, [str(bundle)])
+    openssl_backend._load_alternates(ctx, defaults, [str(bundle)])
 
     assert len(ctx.get_ca_certs()) == 1
 
@@ -304,9 +322,80 @@ def test_fallback_stops_at_first_usable_source(tmp_path: Path) -> None:
     later.mkdir(mode=0)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 
+    candidates = [str(directory), str(bundle), str(later)]
     try:
-        openssl_backend._load_alternates(ctx, [str(directory), str(bundle), str(later)])
+        openssl_backend._load_alternates(
+            ctx, ssl.get_default_verify_paths(), candidates
+        )
     finally:
         later.chmod(0o700)
 
     assert len(ctx.get_ca_certs()) == 1
+
+
+def test_runtime_roots_only_without_an_alternate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    defaults = _default_paths(monkeypatch, "", "")
+    monkeypatch.setattr(ssl, "get_default_verify_paths", lambda: defaults)
+
+    bundle = tmp_path / "alternate.pem"
+    alternate = trustme.CA()
+    alternate.cert_pem.write_to_path(bundle)
+    monkeypatch.setattr(openssl_backend, "_CA_FILE_CANDIDATES", [str(bundle)])
+
+    runtime = trustme.CA()
+    registrations = 0
+
+    def load_runtime_roots(context: ssl.SSLContext) -> None:
+        nonlocal registrations
+        runtime.configure_trust(context)
+        registrations += 1
+
+    monkeypatch.setattr(ssl.SSLContext, "set_default_verify_paths", load_runtime_roots)
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    cert = runtime.issue_cert("localhost")
+
+    _handshake(ctx, alternate.issue_cert("localhost"))
+    assert registrations == 0
+
+    # A cached alternate must still exclude the runtime's other issuers.
+    with pytest.raises(ssl.SSLCertVerificationError):
+        _handshake(ctx, cert)
+    assert registrations == 0
+
+    bundle.unlink()
+    for _ in range(2):
+        _handshake(ctx, cert)
+        assert registrations == 1
+
+
+@pytest.mark.parametrize(
+    "cafile, capath, override",
+    [
+        ("missing.pem", "", None),
+        ("", "missing", None),
+        ("", "", "SSL_CERT_FILE"),
+        ("", "", "SSL_CERT_DIR"),
+    ],
+)
+def test_configured_paths_keep_caller_roots(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    cafile: str,
+    capath: str,
+    override: str | None,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    defaults = _default_paths(monkeypatch, cafile, capath)
+    if override is not None:
+        monkeypatch.setenv(override, "")
+
+    ctx = _CountingContext(ssl.PROTOCOL_TLS_CLIENT)
+    trustme.CA().configure_trust(ctx)
+    expected = ctx.get_ca_certs(binary_form=True)
+
+    openssl_backend._load_alternates(ctx, defaults, [])
+
+    assert ctx.registrations == 0
+    assert ctx.get_ca_certs(binary_form=True) == expected
