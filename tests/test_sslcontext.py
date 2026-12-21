@@ -1,13 +1,32 @@
+import asyncio
+import contextlib
 import datetime
+import platform
 import socket
 import ssl
+from collections.abc import Iterator
+from unittest import mock
 
 import pytest
+import trustme
 import urllib3
+from pytest_httpserver import HTTPServer
 from urllib3.exceptions import InsecureRequestWarning, SSLError
 
 import truststore
 from tests.conftest import NETWORK_TIMEOUT
+from truststore import _api
+
+
+@contextlib.contextmanager
+def _check_chain_extraction() -> Iterator[None]:
+    # Only the Windows and macOS verifiers need the chain after the handshake.
+    with mock.patch.object(
+        _api, "_get_unverified_chain_bytes", wraps=_api._get_unverified_chain_bytes
+    ) as extract:
+        yield
+
+    assert extract.called == (platform.system() in ("Windows", "Darwin"))
 
 
 def test_minimum_maximum_version(trustme_ca, httpserver):
@@ -41,6 +60,7 @@ def test_check_hostname_rejects_mismatch(trustme_ca, httpserver):
         socket.create_connection(
             (httpserver.host, httpserver.port), timeout=NETWORK_TIMEOUT
         ) as sock,
+        _check_chain_extraction(),
         ctx.wrap_socket(sock, server_hostname="localhost"),
     ):
         pass
@@ -52,6 +72,31 @@ def test_check_hostname_rejects_mismatch(trustme_ca, httpserver):
         pytest.raises(ssl.SSLCertVerificationError),
     ):
         ctx.wrap_socket(sock, server_hostname="wrong.example")
+
+
+@pytest.mark.asyncio
+async def test_asyncio_verifies_issuer_and_hostname(
+    trustme_ca: trustme.CA, httpserver: HTTPServer
+) -> None:
+    # asyncio uses wrap_bio(), where the handshake runs after wrapping.
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    address = httpserver.host, httpserver.port
+
+    with pytest.raises(ssl.SSLCertVerificationError):
+        await asyncio.open_connection(*address, ssl=ctx, server_hostname="localhost")
+
+    trustme_ca.configure_trust(ctx)
+    with _check_chain_extraction():
+        _, writer = await asyncio.open_connection(
+            *address, ssl=ctx, server_hostname="localhost"
+        )
+        writer.close()
+        await writer.wait_closed()
+
+    with pytest.raises(ssl.SSLCertVerificationError):
+        await asyncio.open_connection(
+            *address, ssl=ctx, server_hostname="wrong.example"
+        )
 
 
 def test_verify_mode_cert_none(trustme_ca, httpserver, httpserver_ssl_context):

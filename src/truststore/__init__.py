@@ -1,5 +1,6 @@
 """Verify certificates using native system trust stores"""
 
+import platform as _platform
 import sys as _sys
 
 
@@ -10,6 +11,10 @@ def _check_runtime() -> None:
 
     # The chain API is public since 3.13 and available in CPython/PyPy since 3.10.
     if _sys.version_info >= (3, 13) or _sys.implementation.name in ("cpython", "pypy"):
+        return
+
+    # Only native verifiers need to extract the chain after the handshake.
+    if _platform.system() not in ("Windows", "Darwin"):
         return
 
     try:
