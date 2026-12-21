@@ -218,22 +218,32 @@ class SSLContext(_truststore_SSLContext_super_class):  # type: ignore[misc]
     def set_ecdh_curve(self, name: str, /) -> None:
         return self._ctx.set_ecdh_curve(name)
 
-    if sys.version_info >= (3, 15):
+    # These were added in Python 3.15. Use feature detection instead
+    # of a version check in case they're backported to older versions.
+    if hasattr(_original_SSLContext, "set_groups"):
 
         def set_groups(self, grouplist: str, /) -> None:
-            return self._ctx.set_groups(grouplist)
+            return self._ctx.set_groups(grouplist)  # type: ignore[attr-defined,no-any-return,unused-ignore]
+
+    if hasattr(_original_SSLContext, "get_groups"):
 
         def get_groups(self, *, include_aliases: bool = False) -> list[str]:
-            return self._ctx.get_groups(include_aliases=include_aliases)
+            return self._ctx.get_groups(include_aliases=include_aliases)  # type: ignore[attr-defined,no-any-return,unused-ignore]
+
+    if hasattr(_original_SSLContext, "set_ciphersuites"):
 
         def set_ciphersuites(self, ciphersuites: str, /) -> None:
-            return self._ctx.set_ciphersuites(ciphersuites)
+            return self._ctx.set_ciphersuites(ciphersuites)  # type: ignore[attr-defined,no-any-return,unused-ignore]
+
+    if hasattr(_original_SSLContext, "set_client_sigalgs"):
 
         def set_client_sigalgs(self, sigalgslist: str, /) -> None:
-            return self._ctx.set_client_sigalgs(sigalgslist)
+            return self._ctx.set_client_sigalgs(sigalgslist)  # type: ignore[attr-defined,no-any-return,unused-ignore]
+
+    if hasattr(_original_SSLContext, "set_server_sigalgs"):
 
         def set_server_sigalgs(self, sigalgslist: str, /) -> None:
-            return self._ctx.set_server_sigalgs(sigalgslist)
+            return self._ctx.set_server_sigalgs(sigalgslist)  # type: ignore[attr-defined,no-any-return,unused-ignore]
 
     if sys.version_info >= (3, 13):
 

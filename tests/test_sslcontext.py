@@ -122,13 +122,16 @@ def test_set_ecdh_curve_is_applied(trustme_ca, httpserver, httpserver_ssl_contex
         _handshake(ctx, httpserver)
 
 
-requires_py315 = pytest.mark.skipif(
-    sys.version_info < (3, 15),
-    reason="SSLContext.set_groups() and friends were added in Python 3.15",
-)
+def requires_sslcontext_methods(*names: str) -> pytest.MarkDecorator:
+    # Added in Python 3.15, detected by feature in case of backports.
+    return pytest.mark.skipif(
+        not all(hasattr(ssl.SSLContext, name) for name in names),
+        reason="ssl.SSLContext doesn't have "
+        + ", ".join(f"{name}()" for name in names),
+    )
 
 
-@requires_py315
+@requires_sslcontext_methods("set_groups")
 def test_set_groups_is_applied(trustme_ca, httpserver, httpserver_ssl_context):
     httpserver_ssl_context.set_groups("X25519")
 
@@ -144,7 +147,7 @@ def test_set_groups_is_applied(trustme_ca, httpserver, httpserver_ssl_context):
         _handshake(ctx, httpserver)
 
 
-@requires_py315
+@requires_sslcontext_methods("set_ciphersuites")
 def test_set_ciphersuites_is_applied(trustme_ca, httpserver, httpserver_ssl_context):
     httpserver_ssl_context.set_ciphersuites("TLS_AES_256_GCM_SHA384")
 
@@ -155,7 +158,7 @@ def test_set_ciphersuites_is_applied(trustme_ca, httpserver, httpserver_ssl_cont
         _handshake(ctx, httpserver)
 
 
-@requires_py315
+@requires_sslcontext_methods("set_server_sigalgs")
 def test_set_server_sigalgs_is_applied(trustme_ca, httpserver):
     ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     trustme_ca.configure_trust(ctx)
@@ -165,7 +168,7 @@ def test_set_server_sigalgs_is_applied(trustme_ca, httpserver):
         _handshake(ctx, httpserver)
 
 
-@requires_py315
+@requires_sslcontext_methods("set_client_sigalgs", "get_groups")
 def test_set_client_sigalgs_and_get_groups_delegate():
     ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     with mock.patch.object(ctx._ctx, "set_client_sigalgs") as set_client_sigalgs:
