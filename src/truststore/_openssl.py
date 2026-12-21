@@ -50,7 +50,7 @@ def _configure_context(ctx: ssl.SSLContext) -> typing.Iterator[None]:
     if defaults.cafile or (defaults.capath and _capath_contains_certs(defaults.capath)):
         _load_defaults(ctx, defaults)
     else:
-        _load_alternates(ctx, _CA_FILE_CANDIDATES)
+        _load_alternates(ctx, defaults, _CA_FILE_CANDIDATES)
 
     yield
 
@@ -91,7 +91,11 @@ def _load_defaults(ctx: ssl.SSLContext, defaults: ssl.DefaultVerifyPaths) -> Non
     setattr(ctx, _CONTEXT_CA_STATE_ATTR, source)
 
 
-def _load_alternates(ctx: ssl.SSLContext, candidates: typing.Iterable[str]) -> None:
+def _load_alternates(
+    ctx: ssl.SSLContext,
+    defaults: ssl.DefaultVerifyPaths,
+    candidates: typing.Iterable[str],
+) -> None:
     # Stop at the first usable source. Later candidates can be inaccessible.
     previous = getattr(ctx, _CONTEXT_CA_STATE_ATTR, None)
     for path in candidates:
@@ -118,6 +122,16 @@ def _load_alternates(ctx: ssl.SSLContext, candidates: typing.Iterable[str]) -> N
             ctx.load_verify_locations(cafile=path)
             setattr(ctx, _CONTEXT_CA_STATE_ATTR, identity)
             return
+
+    # GraalPy reports no paths but can still use the Java trust store.
+    # Check the original paths since Python filters out missing files.
+    if not (
+        defaults.openssl_cafile
+        or defaults.openssl_capath
+        or defaults.openssl_cafile_env in os.environ
+        or defaults.openssl_capath_env in os.environ
+    ):
+        _load_defaults(ctx, defaults)
 
 
 def _file_identity(path: str | None) -> _FileIdentity | None:
