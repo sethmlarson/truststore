@@ -81,7 +81,19 @@ def _load_defaults(ctx: ssl.SSLContext, defaults: ssl.DefaultVerifyPaths) -> Non
             return
     else:
         before = ctx.cert_store_stats()
-        ctx.set_default_verify_paths()
+        try:
+            ctx.set_default_verify_paths()
+        except FileNotFoundError:
+            # PyPy opens the default file before registering the directory.
+            if (
+                defaults.cafile
+                or not defaults.capath
+                or defaults.openssl_cafile_env in os.environ
+                or defaults.openssl_capath_env in os.environ
+            ):
+                raise
+
+            ctx.load_verify_locations(capath=defaults.capath)
 
         # Default setup can silently skip a file. If nothing was added, confirm
         # the file with an explicit load on the next wrap, even for duplicates.

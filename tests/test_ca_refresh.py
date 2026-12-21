@@ -214,6 +214,83 @@ def test_changed_default_file_keeps_usable_directory(
     _handshake(ctx, other.issue_cert("localhost"))
 
 
+def _set_default_directory(
+    monkeypatch: pytest.MonkeyPatch,
+    directory: str,
+    cafile: str,
+    override: str | None = None,
+) -> None:
+    """Keep the resolved paths fixed while varying the explicit setting."""
+    monkeypatch.setenv("SSL_CERT_FILE", cafile)
+    monkeypatch.setenv("SSL_CERT_DIR", directory)
+    paths = ssl.get_default_verify_paths()
+    monkeypatch.setattr(ssl, "get_default_verify_paths", lambda: paths)
+
+    for name in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
+        if name != override:
+            monkeypatch.delenv(name)
+
+
+@pytest.mark.parametrize("override", [None, "SSL_CERT_FILE", "SSL_CERT_DIR"])
+def test_missing_default_file_with_hashed_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, override: str | None
+) -> None:
+    ca = trustme.CA()
+    directory = _hashed_directory(tmp_path / "certs", ca)
+    missing = str(tmp_path / "missing.pem")
+    _set_default_directory(monkeypatch, directory, missing, override)
+    attempts = 0
+
+    # PyPy tries to open the file before registering the directory.
+    def load_missing_file(context: ssl.SSLContext) -> None:
+        nonlocal attempts
+        attempts += 1
+        context.load_verify_locations(cafile=missing, capath=directory)
+
+    monkeypatch.setattr(ssl.SSLContext, "set_default_verify_paths", load_missing_file)
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    cert = ca.issue_cert("localhost")
+
+    if override is not None:
+        with pytest.raises(FileNotFoundError):
+            _handshake(ctx, cert)
+        return
+
+    _handshake(ctx, cert)
+    assert attempts == 1
+
+    with pytest.raises(ssl.SSLCertVerificationError):
+        _handshake(ctx, trustme.CA().issue_cert("localhost"))
+    assert attempts == 1
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
+def test_default_directory_does_not_hide_file_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: type[OSError]
+) -> None:
+    ca = trustme.CA()
+    directory = _hashed_directory(tmp_path / "certs", ca)
+    bundle = tmp_path / "bundle.pem"
+
+    # A file selected during discovery can disappear before the loader runs.
+    if error is FileNotFoundError:
+        ca.cert_pem.write_to_path(bundle)
+    _set_default_directory(monkeypatch, directory, str(bundle))
+    bundle.unlink(missing_ok=True)
+
+    def load_default_file(context: ssl.SSLContext) -> None:
+        if error is PermissionError:
+            raise PermissionError(str(bundle))
+
+        context.load_verify_locations(cafile=str(bundle), capath=directory)
+
+    monkeypatch.setattr(ssl.SSLContext, "set_default_verify_paths", load_default_file)
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+    with pytest.raises(error):
+        _handshake(ctx, ca.issue_cert("localhost"))
+
+
 class _CountingContext(ssl.SSLContext):
     registrations = 0
     file_loads = 0
