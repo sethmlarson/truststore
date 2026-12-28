@@ -5,8 +5,6 @@ import inspect
 import platform
 import socket
 import ssl
-import socket
-import ssl
 import sys
 from collections.abc import Iterator
 from unittest import mock
