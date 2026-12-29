@@ -195,7 +195,10 @@ async def server(mkcert_certs: CertFiles) -> typing.AsyncIterator[Server]:
         # Check the request was served over HTTPS.
         assert request.scheme == "https"
 
-        return web.Response(status=200)
+        # Pooled clients can outlive the test's event loop on PyPy.
+        response = web.Response(status=200)
+        response.force_close()
+        return response
 
     app = web.Application()
     app.add_routes([web.get("/", handler)])

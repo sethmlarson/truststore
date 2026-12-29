@@ -14,12 +14,18 @@ from ._ssl_constants import (
     _truststore_SSLContext_super_class,
 )
 
+_verify_peercerts_impl: (
+    typing.Callable[[ssl.SSLContext, list[bytes], str | None], None] | None
+)
+
 if platform.system() == "Windows":
     from ._windows import _configure_context, _verify_peercerts_impl
 elif platform.system() == "Darwin":
     from ._macos import _configure_context, _verify_peercerts_impl
 else:
-    from ._openssl import _configure_context, _verify_peercerts_impl
+    from ._openssl import _configure_context
+
+    _verify_peercerts_impl = None
 
 if typing.TYPE_CHECKING:
     from typing_extensions import Buffer
@@ -215,6 +221,36 @@ class SSLContext(_truststore_SSLContext_super_class):  # type: ignore[misc]
     def get_ciphers(self) -> typing.Any:
         return self._ctx.get_ciphers()
 
+    def set_ecdh_curve(self, name: str, /) -> None:
+        return self._ctx.set_ecdh_curve(name)
+
+    # These were added in Python 3.15. Use feature detection instead
+    # of a version check in case they're backported to older versions.
+    if hasattr(_original_SSLContext, "set_groups"):
+
+        def set_groups(self, grouplist: str, /) -> None:
+            return self._ctx.set_groups(grouplist)  # type: ignore[attr-defined,no-any-return,unused-ignore]
+
+    if hasattr(_original_SSLContext, "get_groups"):
+
+        def get_groups(self, *, include_aliases: bool = False) -> list[str]:
+            return self._ctx.get_groups(include_aliases=include_aliases)  # type: ignore[attr-defined,no-any-return,unused-ignore]
+
+    if hasattr(_original_SSLContext, "set_ciphersuites"):
+
+        def set_ciphersuites(self, ciphersuites: str, /) -> None:
+            return self._ctx.set_ciphersuites(ciphersuites)  # type: ignore[attr-defined,no-any-return,unused-ignore]
+
+    if hasattr(_original_SSLContext, "set_client_sigalgs"):
+
+        def set_client_sigalgs(self, sigalgslist: str, /) -> None:
+            return self._ctx.set_client_sigalgs(sigalgslist)  # type: ignore[attr-defined,no-any-return,unused-ignore]
+
+    if hasattr(_original_SSLContext, "set_server_sigalgs"):
+
+        def set_server_sigalgs(self, sigalgslist: str, /) -> None:
+            return self._ctx.set_server_sigalgs(sigalgslist)  # type: ignore[attr-defined,no-any-return,unused-ignore]
+
     if sys.version_info >= (3, 13):
 
         def set_psk_client_callback(
@@ -379,6 +415,10 @@ def _verify_peercerts(
     if sock_or_sslobj.context.check_hostname and not server_hostname:
         raise ValueError("check_hostname requires server_hostname")
 
+    # OpenSSL verifies certificates during the handshake itself.
+    if _verify_peercerts_impl is None:
+        return
+
     sslobj: ssl.SSLObject = sock_or_sslobj  # type: ignore[assignment]
     try:
         while not hasattr(sslobj, "get_unverified_chain"):
@@ -387,6 +427,4 @@ def _verify_peercerts(
         pass
 
     cert_bytes = _get_unverified_chain_bytes(sslobj)
-    _verify_peercerts_impl(
-        sock_or_sslobj.context, cert_bytes, server_hostname=server_hostname
-    )
+    _verify_peercerts_impl(sock_or_sslobj.context, cert_bytes, server_hostname)
