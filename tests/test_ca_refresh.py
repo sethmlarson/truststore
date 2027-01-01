@@ -183,6 +183,20 @@ def _hashed_directory(directory: Path, ca: trustme.CA) -> str:
     return str(directory)
 
 
+def test_directory_list_with_missing_ca_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ca = trustme.CA()
+    first = tmp_path / "first"
+    first.mkdir()
+    second = _hashed_directory(tmp_path / "second", ca)
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "missing"))
+    monkeypatch.setenv("SSL_CERT_DIR", os.pathsep.join([str(first), second]))
+
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    _handshake(ctx, ca.issue_cert("localhost"))
+
+
 @pytest.mark.parametrize("multiple", [False, True])
 def test_changed_directory_on_reused_context(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, multiple: bool
@@ -226,6 +240,69 @@ class _CountingContext(ssl.SSLContext):
         super().load_verify_locations(cafile, capath, cadata)
         if cafile is not None:
             self.file_loads += 1
+
+
+def _hide_default_paths(monkeypatch: pytest.MonkeyPatch, missing: str) -> None:
+    """Simulate missing compiled defaults even on hosts with a system bundle."""
+    monkeypatch.setenv("SSL_CERT_FILE", missing)
+    monkeypatch.setenv("SSL_CERT_DIR", missing)
+    paths = ssl.get_default_verify_paths()
+    monkeypatch.setattr(ssl, "get_default_verify_paths", lambda: paths)
+    monkeypatch.delenv("SSL_CERT_FILE")
+    monkeypatch.delenv("SSL_CERT_DIR")
+
+
+@pytest.mark.parametrize("name", ["SSL_CERT_FILE", "SSL_CERT_DIR"])
+@pytest.mark.parametrize("empty", [False, True], ids=["missing", "empty"])
+def test_one_override_excludes_alternate_bundle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str, empty: bool
+) -> None:
+    missing = str(tmp_path / "missing")
+    _hide_default_paths(monkeypatch, missing)
+
+    ca = trustme.CA()
+    cert = ca.issue_cert("localhost")
+    bundle = tmp_path / "alternate.pem"
+    ca.cert_pem.write_to_path(bundle)
+    monkeypatch.setattr(openssl_backend, "_CA_FILE_CANDIDATES", [str(bundle)])
+
+    _handshake(truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT), cert)
+
+    monkeypatch.setenv(name, "" if empty else missing)
+
+    # A reused context would still trust the CA loaded above.
+    with pytest.raises(ssl.SSLCertVerificationError):
+        _handshake(truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT), cert)
+
+
+@pytest.mark.parametrize(
+    "names",
+    [("SSL_CERT_FILE",), ("SSL_CERT_DIR",), ("SSL_CERT_FILE", "SSL_CERT_DIR")],
+    ids=["file", "directory", "both"],
+)
+@pytest.mark.parametrize("empty", [False, True], ids=["missing", "empty"])
+def test_overrides_match_openssl_on_reuse(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, names: tuple[str, ...], empty: bool
+) -> None:
+    missing = str(tmp_path / "missing")
+    _hide_default_paths(monkeypatch, missing)
+    for name in names:
+        monkeypatch.setenv(name, "" if empty else missing)
+
+    # An unset variable can still select its compiled default. PyPy can also
+    # use the default file when both variables are empty.
+    default = _CountingContext(ssl.PROTOCOL_TLS_CLIENT)
+    default.set_default_verify_paths()
+    expected = default.get_ca_certs(binary_form=True)
+
+    ctx = _CountingContext(ssl.PROTOCOL_TLS_CLIENT)
+    for _ in range(2):
+        with openssl_backend._configure_context(ctx):
+            pass
+
+        assert ctx.registrations == 1
+        assert ctx.file_loads == default.file_loads
+        assert ctx.get_ca_certs(binary_form=True) == expected
 
 
 def test_changed_file_does_not_reregister_directory(

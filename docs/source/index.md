@@ -98,6 +98,17 @@ import truststore  # Raises 'ImportError'
 import truststore  # Raises 'ImportError'
 ```
 
+### Configuring OpenSSL certificate paths
+
+On the OpenSSL backend, `SSL_CERT_FILE` selects the CA bundle and `SSL_CERT_DIR`
+selects one or more directories of certificates named by their subject hashes.
+Separate directories with `:` on Unix. Each variable controls its own path.
+If you set only one, OpenSSL can still use its compiled default for the other.
+
+Setting either variable tells truststore to use OpenSSL's paths without
+searching for alternate system bundles, even if the value is empty or the
+path is missing. Unset both variables to restore automatic discovery.
+
 ### Using truststore with pip
 
 [Pip v22.2](https://discuss.python.org/t/announcement-pip-22-2-release/17543) includes experimental support for verifying certificates with system trust stores using `truststore`. To enable the feature, use the flag `--use-feature=truststore` when installing a package like so:
