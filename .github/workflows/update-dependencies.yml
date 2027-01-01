@@ -55,7 +55,7 @@ jobs:
       - name: Open dependency update
         id: update
         # v8.1.1 signs commits and maintains the update branch and pull request.
-        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # zizmor: ignore[superfluous-actions]
+        uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77 # zizmor: ignore[superfluous-actions]
         with:
           token: ${{ github.token }}
           sign-commits: true
