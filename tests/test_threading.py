@@ -148,17 +148,20 @@ def handshake_deferred(ctx: ssl.SSLContext, server: Server) -> None:
         sock.close()
 
 
-def handshake_wrap_then_connect(ctx: ssl.SSLContext, server: Server) -> None:
-    # wrap_socket() on an unconnected socket; handshake happens in connect().
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        tls = ctx.wrap_socket(sock, server_hostname=server.host)
-        try:
-            tls.connect((server.host, server.port))
-        finally:
-            tls.close()
-    finally:
-        sock.close()
+def handshake_wrap_then_connect(
+    ctx: ssl.SSLContext, server: Server, *, connect_ex: bool = False
+) -> None:
+    address = (server.host, server.port)
+    with (
+        socket.socket() as raw,
+        ctx.wrap_socket(raw, server_hostname=server.host) as tls,
+    ):
+        if connect_ex:
+            assert tls.connect_ex(address) == 0
+        else:
+            tls.connect(address)
+
+        assert tls.version() is not None
 
 
 def handshake_bio(ctx: ssl.SSLContext, server: Server) -> None:
@@ -194,6 +197,46 @@ handshakes = pytest.mark.parametrize(
     ],
     ids=["on_connect", "deferred", "wrap_then_connect", "bio"],
 )
+
+post_handshake_verification_only = pytest.mark.skipif(
+    sys.platform not in ("darwin", "win32"),
+    reason="requires post-handshake peer verification",
+)
+
+
+@pytest.mark.parametrize("connect_ex", [False, True], ids=["connect", "connect_ex"])
+@pytest.mark.asyncio
+async def test_unconnected_socket_trusts_system_ca(
+    server: Server, *, connect_ex: bool
+) -> None:
+    # The server's CA is installed in the system store only.
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+    await asyncio.to_thread(
+        handshake_wrap_then_connect, ctx, server, connect_ex=connect_ex
+    )
+
+
+@post_handshake_verification_only
+@pytest.mark.parametrize("connect_ex", [False, True], ids=["connect", "connect_ex"])
+@pytest.mark.asyncio
+async def test_unconnected_socket_uses_system_verifier(
+    invalid_server: Server, *, connect_ex: bool
+) -> None:
+    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+    # Both paths must report the native verifier's error for the same CA.
+    # A premature rejection by OpenSSL produces a different error code.
+    with pytest.raises(ssl.SSLCertVerificationError) as connected:
+        await asyncio.to_thread(handshake_on_connect, ctx, invalid_server)
+    with pytest.raises(ssl.SSLCertVerificationError) as unconnected:
+        await asyncio.to_thread(
+            handshake_wrap_then_connect, ctx, invalid_server, connect_ex=connect_ex
+        )
+
+    assert unconnected.value.verify_code == connected.value.verify_code
+    assert ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ctx.check_hostname is True
 
 
 @handshakes
