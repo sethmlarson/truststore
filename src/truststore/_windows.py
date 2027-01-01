@@ -500,7 +500,7 @@ def _get_and_verify_cert_chain(
             err.verify_code = error_code
             raise err from None
     finally:
-        if ppChainContext:
+        if ppChainContext and ppChainContext.contents:
             CertFreeCertificateChain(ppChainContext.contents)
 
 
